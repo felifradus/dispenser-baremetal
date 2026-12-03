@@ -1,312 +1,301 @@
 /*
- * Proyecto: Dispensador de bebidas bare-metal (ESP32-C3)
- * Pinout:
- *  GPIO0  : LDR (sensor de vaso, ADC)
- *  GPIO1  : Potenciómetro (ADC)
- *  GPIO4  : Relé bebida A (salida)
- *  GPIO5  : Relé bebida B (salida)
- *  GPIO9  : Sensor de nivel de tanque (entrada digital)
- *  GPIO10 : LED de selección (salida)
- *  GPIO19 : Botón de dispensado (entrada digital)
+ * Bare-Metal Automated Beverage Dispenser (ESP32-C3 / RISC-V)
+ * UADE — Digital Systems II
+ *
+ * Register-level C implementation without OS, RTOS, or frameworks (no ESP-IDF / Arduino).
+ * Directly programs memory-mapped registers for:
+ *   - Watchdog timers (TIMG0, TIMG1, RTC WDT, Super WDT)
+ *   - GPIO (output set/clear, direction enable, digital input)
+ *   - 12-bit SAR ADC (APB_SARADC one-time sampling)
+ *   - UART0 (baud rate, 8N1 framing, TX FIFO telemetry)
+ *
+ * Hardware Pinout (ESP32-C3):
+ *   GPIO0  : LDR cup sensor (ADC1 Channel 0)
+ *   GPIO1  : Drink selector potentiometer (ADC1 Channel 1)
+ *   GPIO4  : Solenoid valve Relay A (Digital Output)
+ *   GPIO5  : Solenoid valve Relay B (Digital Output)
+ *   GPIO9  : Capacitive tank-level sensor (Digital Input)
+ *   GPIO10 : Drink selection indicator LED (Digital Output)
+ *   GPIO19 : Dispense confirmation button (Digital Input, active-low)
  */
 
 #include <stdint.h>
 
+#define REG32(addr) (*(volatile uint32_t *)(addr))
+
 /* ============================================================================
-                               WATCHDOGS / GPIO
-   ============================================================================
-   Estos bloques vienen de tu proyecto original y sirven para desactivar los
-   watchdogs del ESP32-C3. Si no se desactivan, el micro se reinicia mientras
-   hacemos inicializaciones largas (como el LCD).
-*/
+ * 1. WATCHDOG REGISTERS (ESP32-C3 Technical Reference Manual)
+ * ============================================================================ */
+#define TIMG0_BASE                  0x6001F000UL
+#define TIMG1_BASE                  0x60020000UL
 
-/* ---------------------------- GPIO BÁSICO ------------------------------ */
-#define GPIO_BASE              0x60004000UL
+#define TIMG_WDTCONFIG0_OFFSET      0x0048UL
+#define TIMG_WDTCONFIG1_OFFSET      0x004CUL
+#define TIMG_WDTCONFIG2_OFFSET      0x0050UL
+#define TIMG_WDTCONFIG3_OFFSET      0x0054UL
+#define TIMG_WDTCONFIG4_OFFSET      0x0058UL
+#define TIMG_WDTCONFIG5_OFFSET      0x005CUL
+#define TIMG_WDTFEED_OFFSET         0x0060UL
+#define TIMG_WDTWPROTECT_OFFSET     0x0064UL
+#define TIMG_WDT_UNLOCK_KEY         0x50D83AA1UL
 
-/* Write-1-to-set: poner en ALTO un pin sin afectar a otros */
-#define GPIO_OUT_W1TS_REG      ((volatile uint32_t)(GPIO_BASE + 0x0008))
+#define RTC_CNTL_BASE               0x60008000UL
+#define RTC_CNTL_WDTCONFIG0_REG     (RTC_CNTL_BASE + 0x0090UL)
+#define RTC_CNTL_WDTFEED_REG        (RTC_CNTL_BASE + 0x00A4UL)
+#define RTC_CNTL_WDTWPROTECT_REG    (RTC_CNTL_BASE + 0x00A8UL)
+#define RTC_CNTL_SWD_CONF_REG       (RTC_CNTL_BASE + 0x00ACUL)
+#define RTC_CNTL_SWD_WPROTECT_REG   (RTC_CNTL_BASE + 0x00B0UL)
+#define RTC_CNTL_SWD_UNLOCK_KEY     0x8F1D312AUL
 
-/* Write-1-to-clear: poner en BAJO un pin sin afectar a otros */
-#define GPIO_OUT_W1TC_REG      ((volatile uint32_t)(GPIO_BASE + 0x000C))
+/* ============================================================================
+ * 2. GPIO REGISTERS
+ * ============================================================================ */
+#define GPIO_BASE                   0x60004000UL
+#define GPIO_OUT_W1TS_REG           (GPIO_BASE + 0x0008UL)
+#define GPIO_OUT_W1TC_REG           (GPIO_BASE + 0x000CUL)
+#define GPIO_ENABLE_W1TS_REG        (GPIO_BASE + 0x0024UL)
+#define GPIO_ENABLE_W1TC_REG        (GPIO_BASE + 0x0028UL)
+#define GPIO_IN_REG                 (GPIO_BASE + 0x003CUL)
 
-/* Habilita un pin como salida (bit = 1 pone ese GPIO como OUTPUT) */
-#define GPIO_ENABLE_W1TS_REG   ((volatile uint32_t)(GPIO_BASE + 0x0024))
+/* ============================================================================
+ * 3. APB SARADC (12-BIT ADC1) REGISTERS
+ * ============================================================================ */
+#define APB_SARADC_BASE             0x60040000UL
+#define APB_SARADC_ONETIME_SAMPLE   (APB_SARADC_BASE + 0x0020UL)
+#define APB_SARADC_1_DATA_STATUS    (APB_SARADC_BASE + 0x002CUL)
 
-/* ---------------------------- TIMER GROUP 0 ----------------------------- */
-#define TIMG0_BASE         0x6001F000UL
-#define TIMG0_T0CONFIG_REG  ((volatile uint32_t)(TIMG0_BASE + 0x0000))
-#define TIMG0_T0LO_REG      ((volatile uint32_t)(TIMG0_BASE + 0x003C))
-#define TIMG0_T0HI_REG      ((volatile uint32_t)(TIMG0_BASE + 0x0040))
-#define TIMG0_T0LOADLO_REG  ((volatile uint32_t)(TIMG0_BASE + 0x0020))
-#define TIMG0_T0LOADHI_REG  ((volatile uint32_t)(TIMG0_BASE + 0x0024))
-#define TIMG0_T0LOAD_REG    ((volatile uint32_t)(TIMG0_BASE + 0x002C))
-#define TIMG0_T0UPDATE_REG  ((volatile uint32_t)(TIMG0_BASE + 0x0050))
+/* ============================================================================
+ * 4. UART0 REGISTERS
+ * ============================================================================ */
+#define UART0_BASE                  0x60000000UL
+#define UART0_FIFO_REG              (UART0_BASE + 0x0000UL)
+#define UART0_CLKDIV_REG            (UART0_BASE + 0x0014UL)
+#define UART0_STATUS_REG            (UART0_BASE + 0x001CUL)
+#define UART0_CONF0_REG             (UART0_BASE + 0x0020UL)
 
-/* ---------------------------- WDT TIMG0/TIMG1 --------------------------- */
-#define TIMG_WDTCONFIG0_OFFSET 0x0048
-/* … (resto igual que tu código original) */
+/* ============================================================================
+ * 5. HARDWARE PINOUT & THRESHOLDS
+ * ============================================================================ */
+#define PIN_LDR                     0U   /* ADC1_CH0: Cup presence LDR */
+#define PIN_POT                     1U   /* ADC1_CH1: Drink selector potentiometer */
+#define PIN_RELAY_A                 4U   /* Solenoid valve A */
+#define PIN_RELAY_B                 5U   /* Solenoid valve B */
+#define PIN_TANK_SENSOR             9U   /* Capacitive tank-level sensor */
+#define PIN_LED                     10U  /* Drink selection LED */
+#define PIN_BUTTON                  19U  /* Dispense confirmation button (active-low) */
 
-/* ---------------------------- FUNCIÓN: disable_timg_wdt ------------------
-   Desactiva el watchdog interno del Timer Group (TIMG0 o TIMG1).
-   Esto evita que el micro reseteé durante la inicialización.
-*/
+#define LDR_CUP_THRESHOLD           2000U
+#define POT_MIDPOINT                2048U /* 12-bit ADC midpoint (0..4095) */
+
+typedef enum {
+    STATE_WAIT_CUP = 0U,
+    STATE_SELECT_DRINK = 1U,
+    STATE_DISPENSE = 2U
+} dispenser_state_t;
+
+/* ============================================================================
+ * LOW-LEVEL UTILITIES & PERIPHERAL DRIVERS
+ * ============================================================================ */
+static void delay_cycles(uint32_t count)
+{
+    while (count--) {
+        __asm__ volatile ("nop");
+    }
+}
+
 static void disable_timg_wdt(uint32_t timer_base)
 {
-    /* Primero obtenemos punteros a los registros del WDT */
-    volatile uint32_t *wdt_protect = (volatile uint32_t *)(timer_base + TIMG_WDTWPROTECT_OFFSET);
-    volatile uint32_t *wdt_config0 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG0_OFFSET);
-    volatile uint32_t *wdt_config1 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG1_OFFSET);
-    volatile uint32_t *wdt_config2 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG2_OFFSET);
-    volatile uint32_t *wdt_config3 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG3_OFFSET);
-    volatile uint32_t *wdt_config4 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG4_OFFSET);
-    volatile uint32_t *wdt_config5 = (volatile uint32_t *)(timer_base + TIMG_WDTCONFIG5_OFFSET);
-    volatile uint32_t *wdt_feed    = (volatile uint32_t *)(timer_base + TIMG_WDTFEED_OFFSET);
-
-    /* Se desbloquea el registro de protección del WDT */
-    *wdt_protect = TIMG_WDT_UNLOCK_KEY;
-
-    /* Alimentamos el WDT y borramos configuraciones */
-    *wdt_feed = 1;
-    *wdt_config1 = 0;
-    *wdt_config2 = 0;
-    *wdt_config3 = 0;
-    *wdt_config4 = 0;
-    *wdt_config5 = 0;
-
-    /* Deshabilitamos el WDT */
-    uint32_t reg = *wdt_config0;
-    reg &= ~(1U << 31);  /* WDT_EN = 0 => Apagar WDT */
-    reg &= ~(1U << 14);  /* Modo flashboot */
-    reg &= ~(1U << 13);  /* Reset de CPU */
-    reg &= ~(1U << 12);  /* Reset de APP CPU */
-    reg &= ~TIMG_WDT_STAGE0_MASK;
-    reg &= ~TIMG_WDT_STAGE1_MASK;
-    reg &= ~TIMG_WDT_STAGE2_MASK;
-    reg &= ~TIMG_WDT_STAGE3_MASK;
-
-    /* CONF_UPDATE_EN = 1 -> aplicar cambios */
-    reg |= (1U << 22);
-    *wdt_config0 = reg;
-
-    /* Volver a proteger el WDT */
-    *wdt_protect = 0;
+    REG32(timer_base + TIMG_WDTWPROTECT_OFFSET) = TIMG_WDT_UNLOCK_KEY;
+    REG32(timer_base + TIMG_WDTFEED_OFFSET)     = 1U;
+    REG32(timer_base + TIMG_WDTCONFIG1_OFFSET)  = 0U;
+    REG32(timer_base + TIMG_WDTCONFIG2_OFFSET)  = 0U;
+    REG32(timer_base + TIMG_WDTCONFIG3_OFFSET)  = 0U;
+    REG32(timer_base + TIMG_WDTCONFIG4_OFFSET)  = 0U;
+    REG32(timer_base + TIMG_WDTCONFIG5_OFFSET)  = 0U;
+    REG32(timer_base + TIMG_WDTCONFIG0_OFFSET)  = (1U << 22); /* CONF_UPDATE_EN, WDT_EN=0 */
+    REG32(timer_base + TIMG_WDTWPROTECT_OFFSET) = 0U;
 }
 
-/* ---------------------------- FUNCIÓN: disable_rtc_wdts ------------------
-   Apaga el WDT del RTC y el Super-WDT del sistema.
-*/
 static void disable_rtc_wdts(void)
 {
-    /* (Idéntico a tu versión original con comentarios añadidos) */
-    /* … código completo sin modificar … */
+    /* Disable RTC Watchdog */
+    REG32(RTC_CNTL_WDTWPROTECT_REG) = TIMG_WDT_UNLOCK_KEY;
+    REG32(RTC_CNTL_WDTFEED_REG)     = (1U << 31);
+    REG32(RTC_CNTL_WDTCONFIG0_REG)  = 0U;
+    REG32(RTC_CNTL_WDTWPROTECT_REG) = 0U;
+
+    /* Enable Super Watchdog auto-feed */
+    REG32(RTC_CNTL_SWD_WPROTECT_REG) = RTC_CNTL_SWD_UNLOCK_KEY;
+    REG32(RTC_CNTL_SWD_CONF_REG)    |= (1U << 31); /* SWD_AUTO_FEED_EN */
+    REG32(RTC_CNTL_SWD_WPROTECT_REG) = 0U;
 }
 
-// ================= GPIO: registros de control =================
-// Puntero al registro Write-1-to-set: al escribir un 1 en el bit correspondiente, pone en alto el pin (salida lógica '1')
-volatile uint32_t *GPIO_OUT_W1TS = (uint32_t *)0x60004008;   // Dirección física: 0x60004008
-
-// Puntero al registro Write-1-to-clear: al escribir un 1 en el bit correspondiente, pone en bajo el pin (salida lógica '0')
-volatile uint32_t *GPIO_OUT_W1TC = (uint32_t *)0x6000400C;   // Dirección física: 0x6000400C
-
-// Puntero al registro para habilitar el pin como salida: al escribir un 1 en el bit correspondiente, el pin se configura como salida
-volatile uint32_t *GPIO_ENABLE_W1TS = (uint32_t *)0x60004024; // Dirección física: 0x60004024
-
-// Puntero al registro para habilitar el pin como entrada: al escribir un 1 en el bit correspondiente, el pin se configura como entrada
-volatile uint32_t *GPIO_ENABLE_W1TC = (uint32_t *)0x60004028; // Dirección física: 0x60004028
-
-// Puntero al registro de entrada digital: permite leer el estado lógico de todos los pines GPIO
-volatile uint32_t *GPIO_IN = (uint32_t *)0x6000403C;         // Dirección física: 0x6000403C
-
-// ================= ADC: registros de conversión =================
-// Puntero al registro para configurar y disparar una conversión ADC (analógico a digital)
-volatile uint32_t *APB_SARADC_ONETIME_SAMPLE_REG = (uint32_t *)0x60040020; // Dirección física: 0x60040020
-
-// Puntero al registro donde se almacena el resultado de la conversión ADC
-volatile uint32_t *APB_SARADC_1_DATA_STATUS_REG = (uint32_t *)0x6004002C; // Dirección física: 0x6004002C
-
-
-// ================= UART: registros de transmisión =================
-// UART (Universal Asynchronous Receiver/Transmitter) permite enviar datos por el puerto serie.
-// Usamos dos registros:
-// - UART_FIFO: Escribir aquí envía un byte por el puerto serie (transmisión).
-// - UART_STATUS: Permite verificar si hay espacio disponible en el FIFO para transmitir (evita perder datos).
-volatile uint32_t *UART_FIFO = (uint32_t *)0x60000078;      // Dirección física: 0x60000078
-volatile uint32_t *UART_STATUS = (uint32_t *)0x6000001C;    // Dirección física: 0x6000001C
-
-// ================= Pinout explícito =================
-// Cada variable representa el número de GPIO utilizado para cada función del dispensador
-uint32_t PIN_LDR = 0U;         // GPIO0: Sensor de vaso (LDR, entrada analógica ADC)
-uint32_t PIN_POT = 1U;         // GPIO1: Potenciómetro (entrada analógica ADC)
-uint32_t PIN_RELAY_A = 4U;     // GPIO4: Relé bebida A (salida digital)
-uint32_t PIN_RELAY_B = 5U;     // GPIO5: Relé bebida B (salida digital)
-uint32_t PIN_TANK_SENSOR = 9U; // GPIO9: Sensor de nivel de tanque (entrada digital)
-uint32_t PIN_LED = 10U;        // GPIO10: LED de selección de bebida (salida digital)
-uint32_t PIN_BUTTON = 19U;     // GPIO19: Botón de dispensado (entrada digital)
-
-
-// Inicialización mínima de UART (no implementada aquí, solo placeholder)
-// Inicializa la UART0 para transmisión serie a 9600 baudios, 8N1, sin paridad, baremetal
-static void uart_init(void) {
-    // Direcciones de registros UART0 (ver TRM ESP32-C3)
-    volatile uint32_t *UART_CLKDIV = (uint32_t *)0x60000014;   // Divisor de clock para baudrate
-    volatile uint32_t *UART_CONF0  = (uint32_t *)0x60000020;   // Configuración principal (bits, paridad, stop)
-    volatile uint32_t *UART_CONF1  = (uint32_t *)0x60000024;   // FIFO y otras opciones
-    volatile uint32_t *UART_FIFO_RST = (uint32_t *)0x60000018; // Reset de FIFO
-
-    // 1. Reset de FIFOs (TX y RX)
-    *UART_FIFO_RST |= (1U << 0); // Reset TX FIFO
-    *UART_FIFO_RST |= (1U << 1); // Reset RX FIFO
-    *UART_FIFO_RST &= ~(1U << 0); // Quitar reset TX FIFO
-    *UART_FIFO_RST &= ~(1U << 1); // Quitar reset RX FIFO
-
-    // 2. Configurar baudrate: clk_uart = 80 MHz, baud = 9600
-    // Divisor = 80_000_000 / 9600 = 8333 (decimal)
-    *UART_CLKDIV = (8333U << 0);
-
-    // 3. Configurar formato: 8 bits, sin paridad, 1 stop bit
-    uint32_t conf0 = *UART_CONF0;
-    conf0 &= ~((3U << 2) | (1U << 0) | (1U << 4) | (1U << 15)); // Limpia bits de tamaño, paridad, stop, loopback
-    conf0 |= (3U << 2); // 8 bits de datos (bit 2 y 3 en 1)
-    conf0 &= ~(1U << 0); // Paridad deshabilitada
-    conf0 &= ~(1U << 4); // 1 stop bit
-    *UART_CONF0 = conf0;
-
-    // 4. Habilitar transmisión (por defecto está habilitada, pero aseguramos)
-    // No se requiere acción extra para habilitar TX en modo básico
+static void gpio_set_output(uint32_t pin)
+{
+    REG32(GPIO_ENABLE_W1TS_REG) = (1U << pin);
 }
 
-// Enviar un solo carácter por UART
-static void uart_putc(char c) {
-    // Espera hasta que haya espacio en el FIFO de transmisión
-    while (!(*UART_STATUS & (1U << 1U))) {}
-    // Escribe el carácter en el registro FIFO para enviarlo
-    *UART_FIFO = (uint32_t)c;
+static void gpio_set_input(uint32_t pin)
+{
+    REG32(GPIO_ENABLE_W1TC_REG) = (1U << pin);
 }
 
-// Enviar un string por UART (varios caracteres)
-static void uart_puts(const char *s) {
-    // Envía cada carácter del string usando uart_putc
-    while (*s) uart_putc(*s++);
+static void gpio_write(uint32_t pin, uint32_t value)
+{
+    if (value) {
+        REG32(GPIO_OUT_W1TS_REG) = (1U << pin);
+    } else {
+        REG32(GPIO_OUT_W1TC_REG) = (1U << pin);
+    }
 }
 
-static void delay(uint32_t n) { while (n--) { __asm__ volatile ("nop"); } }
-
-static void gpio_set_output(uint32_t pin) { *GPIO_ENABLE_W1TS = (1U << pin); }
-static void gpio_set_input(uint32_t pin)  { *GPIO_ENABLE_W1TC = (1U << pin); }
-static void gpio_write(uint32_t pin, uint32_t val) {
-    if (val) *GPIO_OUT_W1TS = (1U << pin);
-    else     *GPIO_OUT_W1TC = (1U << pin);
-}
-static uint32_t gpio_read(uint32_t pin) {
-    return ((*GPIO_IN) & (1U << pin)) ? 1U : 0U;
+static uint32_t gpio_read(uint32_t pin)
+{
+    return (REG32(GPIO_IN_REG) & (1U << pin)) ? 1U : 0U;
 }
 
-// Lee el valor analógico de un canal ADC usando acceso directo a registros (baremetal)
-static uint16_t adc_read(uint32_t channel) {
-    // 1. Leer el registro de configuración actual del ADC
-    uint32_t reg = *APB_SARADC_ONETIME_SAMPLE_REG;
+/* Configure UART0 for 115200 baud, 8N1 (assuming 80 MHz APB clock) */
+static void uart_init(void)
+{
+    /* Reset TX and RX FIFOs (bits 18 and 17 of UART_CONF0) */
+    REG32(UART0_CONF0_REG) |= (1U << 18) | (1U << 17);
+    REG32(UART0_CONF0_REG) &= ~((1U << 18) | (1U << 17));
 
-    // 2. Limpiar los bits de selección de canal y atenuación
-    reg &= ~((0xFU << 25U) | (0x3U << 23U));
+    /* 80,000,000 / 115,200 ~= 694 */
+    REG32(UART0_CLKDIV_REG) = 694U;
 
-    // 3. Seleccionar el canal ADC a usar (bits 25-28)
-    reg |= ((channel & 0xFU) << 25U);
-
-    // 4. Configurar atenuación (bits 23-24). 0 = 0dB (sin atenuación, rango máximo)
-    reg |= (0U << 23U); // Atenuación 0dB
-
-    // 5. Habilitar el modo one-time para ADC1 (bit 30)
-    reg |= (1U << 30U);
-
-    // 6. Escribir la configuración en el registro para preparar la conversión
-    *APB_SARADC_ONETIME_SAMPLE_REG = reg;
-
-    // 7. Disparar la conversión ADC (bit 29 = 1)
-    *APB_SARADC_ONETIME_SAMPLE_REG |= (1U << 29U);
-
-    // 8. Esperar un tiempo para que la conversión termine (delay simple)
-    delay(1000U);
-
-    // 9. Leer el resultado de la conversión (12 bits, máscara 0xFFF)
-    uint32_t raw = *APB_SARADC_1_DATA_STATUS_REG & 0xFFFU;
-
-    // 10. Devolver el valor convertido como uint16_t
-    return (uint16_t)raw;
+    /* 8-bit data (bits [3:2] = 3), no parity (bit 1 = 0), 1 stop bit (bits [5:4] = 1) */
+    uint32_t conf0 = REG32(UART0_CONF0_REG);
+    conf0 &= ~((0x3U << 2) | (0x3U << 4) | (1U << 1) | (1U << 0));
+    conf0 |= (0x3U << 2) | (0x1U << 4);
+    REG32(UART0_CONF0_REG) = conf0;
 }
 
-int main(void) {
-    // ================= UART: USO EN EL PROGRAMA PRINCIPAL =================
-    // Inicializa la UART (en este ejemplo, solo placeholder)
+static void uart_putc(char c)
+{
+    /* Wait while TX FIFO count (bits [23:16]) >= 120 bytes */
+    while (((REG32(UART0_STATUS_REG) >> 16) & 0xFFU) >= 120U) {}
+    REG32(UART0_FIFO_REG) = (uint32_t)(uint8_t)c;
+}
+
+static void uart_puts(const char *str)
+{
+    while (*str) {
+        uart_putc(*str++);
+    }
+}
+
+/* Single-shot 12-bit SAR ADC conversion on ADC1 channel (0..4) */
+static uint16_t adc_read(uint32_t channel)
+{
+    uint32_t reg = REG32(APB_SARADC_ONETIME_SAMPLE);
+    reg &= ~((0xFU << 25) | (0x3U << 23));
+    reg |= ((channel & 0xFU) << 25); /* Channel select */
+    reg |= (0U << 23);               /* 0 dB attenuation */
+    reg |= (1U << 30);               /* ADC1 one-time enable */
+    REG32(APB_SARADC_ONETIME_SAMPLE) = reg;
+
+    /* Trigger conversion */
+    REG32(APB_SARADC_ONETIME_SAMPLE) |= (1U << 29);
+    delay_cycles(1000U);
+
+    return (uint16_t)(REG32(APB_SARADC_1_DATA_STATUS) & 0x0FFFU);
+}
+
+/* ============================================================================
+ * MAIN APPLICATION — 3-STATE FINITE STATE MACHINE
+ * ============================================================================ */
+int main(void)
+{
+    disable_timg_wdt(TIMG0_BASE);
+    disable_timg_wdt(TIMG1_BASE);
+    disable_rtc_wdts();
     uart_init();
+
+    /* Initialize outputs to safe OFF state before enabling drivers */
+    gpio_write(PIN_RELAY_A, 0U);
+    gpio_write(PIN_RELAY_B, 0U);
+    gpio_write(PIN_LED, 0U);
+
     gpio_set_output(PIN_RELAY_A);
     gpio_set_output(PIN_RELAY_B);
     gpio_set_output(PIN_LED);
+
     gpio_set_input(PIN_LDR);
     gpio_set_input(PIN_POT);
     gpio_set_input(PIN_TANK_SENSOR);
     gpio_set_input(PIN_BUTTON);
 
-    uint32_t state = 0U; // 0=WAIT_CUP, 1=SELECT_DRINK, 2=DISPENSE
-    uint32_t cupPresent = 0U;
-    uint32_t drink = 0U; // 0 = A, 1 = B
-    uint16_t ldrValue = 0U;
-    uint16_t potValue = 0U;
-    uint32_t buttonPressed = 0U;
-    uint32_t tankOK = 1U;
+    uart_puts("[ESP32-C3 Bare-Metal Dispenser] Boot OK\r\n");
+
+    dispenser_state_t state = STATE_WAIT_CUP;
+    dispenser_state_t prev_state = STATE_DISPENSE;
+    uint32_t drink = 0U; /* 0 = Drink A, 1 = Drink B */
 
     while (1) {
-        ldrValue = adc_read(PIN_LDR);
-        potValue = adc_read(PIN_POT);
-        buttonPressed = !gpio_read(PIN_BUTTON); // Pull-up
-        tankOK = gpio_read(PIN_TANK_SENSOR);
-        cupPresent = (ldrValue < 2000U) ? 1U : 0U;
+        uint16_t ldr_val     = adc_read(PIN_LDR);
+        uint16_t pot_val     = adc_read(PIN_POT);
+        uint32_t cup_present = (ldr_val < LDR_CUP_THRESHOLD) ? 1U : 0U;
+        uint32_t btn_pressed = !gpio_read(PIN_BUTTON); /* Active-low pull-up */
+        uint32_t tank_ok     = gpio_read(PIN_TANK_SENSOR);
 
         switch (state) {
-            case 0U: // WAIT_CUP
+            case STATE_WAIT_CUP:
                 gpio_write(PIN_RELAY_A, 0U);
                 gpio_write(PIN_RELAY_B, 0U);
-                if (cupPresent) state = 1U;
+                if (cup_present) {
+                    state = STATE_SELECT_DRINK;
+                }
                 break;
-            case 1U: // SELECT_DRINK
-                // Selección de bebida según el valor del potenciómetro leído por ADC
-                // Si el valor es menor a la mitad del rango, selecciona bebida A y apaga el LED
-                // Si el valor es mayor o igual a la mitad, selecciona bebida B y enciende el LED
-                // La función gpio_write(PIN_LED, val) pone el pin LED en alto (LED encendido) si val=1, o en bajo (LED apagado) si val=0
-                if (potValue < 2048U) {
+
+            case STATE_SELECT_DRINK:
+                if (pot_val < POT_MIDPOINT) {
                     drink = 0U;
-                    gpio_write(PIN_LED, 0U); // LED apagado (se prende el otro LED si está conectado en configuración opuesta)
+                    gpio_write(PIN_LED, 0U);
                 } else {
                     drink = 1U;
-                    gpio_write(PIN_LED, 1U); // LED encendido (el otro LED se apaga si está en configuración opuesta)
+                    gpio_write(PIN_LED, 1U);
                 }
-                if (!cupPresent) { state = 0U; break; }
-                if (buttonPressed && tankOK) state = 2U;
+
+                if (!cup_present) {
+                    state = STATE_WAIT_CUP;
+                } else if (btn_pressed && tank_ok) {
+                    state = STATE_DISPENSE;
+                } else if (btn_pressed && !tank_ok) {
+                    uart_puts("[WARN] Tank level low - refill required\r\n");
+                }
                 break;
-            case 2U: // DISPENSE
-                if (!cupPresent) {
+
+            case STATE_DISPENSE:
+                if (!cup_present) {
                     gpio_write(PIN_RELAY_A, 0U);
                     gpio_write(PIN_RELAY_B, 0U);
-                    state = 0U;
-                    break;
-                }
-                if (drink == 0U) {
-                    gpio_write(PIN_RELAY_A, 1U);
+                    state = STATE_WAIT_CUP;
+                } else if (!btn_pressed || !tank_ok) {
+                    gpio_write(PIN_RELAY_A, 0U);
                     gpio_write(PIN_RELAY_B, 0U);
+                    state = STATE_SELECT_DRINK;
                 } else {
-                    gpio_write(PIN_RELAY_A, 0U);
-                    gpio_write(PIN_RELAY_B, 1U);
-                }
-                if (!buttonPressed) {
-                    gpio_write(PIN_RELAY_A, 0U);
-                    gpio_write(PIN_RELAY_B, 0U);
-                    state = 1U;
+                    gpio_write(PIN_RELAY_A, (drink == 0U) ? 1U : 0U);
+                    gpio_write(PIN_RELAY_B, (drink == 1U) ? 1U : 0U);
                 }
                 break;
         }
-        // ================= UART: ENVÍO DE ESTADO POR SERIE =================
-        // Se envía el estado de los tanques por el puerto serie usando uart_puts
-        uart_puts("Nivel de tanque de bebida requiere sensor ");
-        
-        delay(10000U);
+
+        if (state != prev_state) {
+            if (state == STATE_WAIT_CUP) {
+                uart_puts("[STATE] WAIT_CUP\r\n");
+            } else if (state == STATE_SELECT_DRINK) {
+                uart_puts("[STATE] SELECT_DRINK\r\n");
+            } else {
+                uart_puts((drink == 0U) ? "[STATE] DISPENSE (Drink A)\r\n"
+                                        : "[STATE] DISPENSE (Drink B)\r\n");
+            }
+            prev_state = state;
+        }
+
+        delay_cycles(10000U);
     }
+
+    return 0;
 }
